@@ -67,8 +67,9 @@ export const FindingsSchema = z.object({
 // Action inputs
 export const ActionInputsSchema = z.object({
   api_key: z.string().describe('LLM API key'),
-  provider: z.enum(['anthropic', 'openai', 'google']).default('anthropic'),
-  model: z.string().max(200).default('claude-3-5-sonnet-20241022'),
+  provider: z.enum(['anthropic', 'openai', 'google', 'openai-compatible']).default('anthropic'),
+  model: z.string().max(200).optional().describe('Model name; defaults to a per-provider model if omitted'),
+  base_url: z.string().max(500).optional().describe('Base URL for the openai-compatible provider'),
   skeptic_pass: z.boolean().default(true),
   post_comments: z.boolean().default(true),
   fail_on_severity: z.enum(['critical', 'high', 'medium', 'low', 'none']).default('high'),

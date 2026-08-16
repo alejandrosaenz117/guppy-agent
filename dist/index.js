@@ -85261,8 +85261,9 @@ const FindingsSchema = types/* object */.Ry({
 // Action inputs
 const ActionInputsSchema = types/* object */.Ry({
     api_key: types/* string */.Z_().describe('LLM API key'),
-    provider: types/* enum */.Km(['anthropic', 'openai', 'google']).default('anthropic'),
-    model: types/* string */.Z_().max(200).default('claude-3-5-sonnet-20241022'),
+    provider: types/* enum */.Km(['anthropic', 'openai', 'google', 'openai-compatible']).default('anthropic'),
+    model: types/* string */.Z_().max(200).optional().describe('Model name; defaults to a per-provider model if omitted'),
+    base_url: types/* string */.Z_().max(500).optional().describe('Base URL for the openai-compatible provider'),
     skeptic_pass: types/* boolean */.O7().default(true),
     post_comments: types/* boolean */.O7().default(true),
     fail_on_severity: types/* enum */.Km(['critical', 'high', 'medium', 'low', 'none']).default('high'),
@@ -109908,6 +109909,11 @@ var google = createGoogleGenerativeAI();
 
 
 
+const DEFAULT_MODELS = {
+    anthropic: 'claude-sonnet-4-5',
+    openai: 'gpt-5',
+    google: 'gemini-2.5-pro',
+};
 async function resolveStaleComment(octokit, owner, repo, comment, fixedSha) {
     const shortSha = fixedSha.slice(0, 7);
     const resolvedBody = `_(Guppy finding resolved — issue no longer detected as of commit \`${shortSha}\`.)_`;
@@ -109946,7 +109952,8 @@ async function main() {
         }
         lib_core.setSecret(api_key);
         const provider = lib_core.getInput('provider') || 'anthropic';
-        const model = lib_core.getInput('model') || 'claude-3-5-sonnet-20241022';
+        const model = lib_core.getInput('model') || undefined;
+        const base_url = lib_core.getInput('base_url') || undefined;
         const skeptic_pass = lib_core.getBooleanInput('skeptic_pass');
         const post_comments = lib_core.getBooleanInput('post_comments');
         const fail_on_severity = lib_core.getInput('fail_on_severity') || 'high';
@@ -109966,6 +109973,7 @@ async function main() {
             api_key,
             provider,
             model,
+            base_url,
             skeptic_pass,
             post_comments,
             fail_on_severity,
@@ -109980,21 +109988,38 @@ async function main() {
         });
         // Set API key in environment and select model client
         let modelClient;
+        let resolvedModel;
         switch (inputs.provider) {
+            case 'openai-compatible':
+                if (!inputs.base_url) {
+                    throw new Error('[Guppy] Error: "base_url" is required when provider is "openai-compatible"');
+                }
+                if (!inputs.model) {
+                    throw new Error('[Guppy] Error: "model" is required when provider is "openai-compatible"');
+                }
+                resolvedModel = inputs.model;
+                // .chat() targets the Chat Completions API — the endpoint third-party
+                // OpenAI-compatible servers (Groq, Ollama, etc.) actually implement,
+                // unlike the default call signature which uses OpenAI's Responses API.
+                modelClient = createOpenAI({ apiKey: inputs.api_key, baseURL: inputs.base_url }).chat(resolvedModel);
+                break;
             case 'openai':
+                resolvedModel = inputs.model || DEFAULT_MODELS.openai;
                 process.env.OPENAI_API_KEY = inputs.api_key;
-                modelClient = openai(inputs.model);
+                modelClient = openai(resolvedModel);
                 break;
             case 'google':
+                resolvedModel = inputs.model || DEFAULT_MODELS.google;
                 process.env.GOOGLE_GENERATIVE_AI_API_KEY = inputs.api_key;
-                modelClient = google(inputs.model);
+                modelClient = google(resolvedModel);
                 break;
             case 'anthropic':
             default:
+                resolvedModel = inputs.model || DEFAULT_MODELS.anthropic;
                 process.env.ANTHROPIC_API_KEY = inputs.api_key;
-                modelClient = anthropic(inputs.model);
+                modelClient = anthropic(resolvedModel);
         }
-        lib_core.debug(`[Guppy] Model client initialized: ${inputs.provider}/${inputs.model}`);
+        lib_core.debug(`[Guppy] Model client initialized: ${inputs.provider}/${resolvedModel}`);
         // Extract PR context
         const context = github.context;
         if (!context.payload.pull_request) {

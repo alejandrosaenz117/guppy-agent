@@ -27,8 +27,9 @@ Both `LLM_API_KEY` and `GITHUB_TOKEN` also accept the legacy `with:` input param
 | -------------------- | ---------------------------- | ----------------------------------------------- |
 | `api_key`            | —                            | Anthropic, OpenAI, or Google API key. Prefer `LLM_API_KEY` env var. |
 | `github_token`       | —                            | GitHub token. Prefer `GITHUB_TOKEN` env var (set automatically by the runner). |
-| `provider`           | `anthropic`                  | `anthropic` · `openai` · `google`               |
-| `model`              | `claude-3-5-sonnet-20241022` | Any model from the provider                     |
+| `provider`           | `anthropic`                  | `anthropic` · `openai` · `google` · `openai-compatible` |
+| `model`              | Per-provider (e.g. `claude-sonnet-4-5`) | Any model from the provider. Required when `provider` is `openai-compatible`. |
+| `base_url`           | —                             | Base URL for the `openai-compatible` provider (e.g. Groq, Ollama, Together). Required when `provider` is `openai-compatible`. |
 | `fail_on_severity`   | `high`                       | `critical` · `high` · `medium` · `low` · `none` |
 | `comment_severity_threshold` | `high` | Minimum severity for posting PR comments (`critical` · `high` · `medium` · `low` · `none`) |
 | `skeptic_pass`       | `true`                       | Run a second pass to filter false positives. Set to `false` for single-pass mode. |

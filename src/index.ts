@@ -13,8 +13,14 @@ import type { ScaFinding } from './types.js';
 import { gzipSync } from 'zlib';
 import { extractTouchedLines, isStaleComment } from './diff.js';
 import { anthropic } from '@ai-sdk/anthropic';
-import { openai } from '@ai-sdk/openai';
+import { openai, createOpenAI } from '@ai-sdk/openai';
 import { google } from '@ai-sdk/google';
+
+const DEFAULT_MODELS: Record<'anthropic' | 'openai' | 'google', string> = {
+  anthropic: 'claude-sonnet-4-5',
+  openai: 'gpt-5',
+  google: 'gemini-2.5-pro',
+};
 
 async function resolveStaleComment(
   octokit: ReturnType<typeof github.getOctokit>,
@@ -66,7 +72,8 @@ async function main() {
     }
     core.setSecret(api_key);
     const provider = core.getInput('provider') || 'anthropic';
-    const model = core.getInput('model') || 'claude-3-5-sonnet-20241022';
+    const model = core.getInput('model') || undefined;
+    const base_url = core.getInput('base_url') || undefined;
     const skeptic_pass = core.getBooleanInput('skeptic_pass');
     const post_comments = core.getBooleanInput('post_comments');
     const fail_on_severity = core.getInput('fail_on_severity') || 'high';
@@ -87,6 +94,7 @@ async function main() {
       api_key,
       provider,
       model,
+      base_url,
       skeptic_pass,
       post_comments,
       fail_on_severity,
@@ -102,22 +110,39 @@ async function main() {
 
     // Set API key in environment and select model client
     let modelClient;
+    let resolvedModel: string;
     switch (inputs.provider) {
+      case 'openai-compatible':
+        if (!inputs.base_url) {
+          throw new Error('[Guppy] Error: "base_url" is required when provider is "openai-compatible"');
+        }
+        if (!inputs.model) {
+          throw new Error('[Guppy] Error: "model" is required when provider is "openai-compatible"');
+        }
+        resolvedModel = inputs.model;
+        // .chat() targets the Chat Completions API — the endpoint third-party
+        // OpenAI-compatible servers (Groq, Ollama, etc.) actually implement,
+        // unlike the default call signature which uses OpenAI's Responses API.
+        modelClient = createOpenAI({ apiKey: inputs.api_key, baseURL: inputs.base_url }).chat(resolvedModel);
+        break;
       case 'openai':
+        resolvedModel = inputs.model || DEFAULT_MODELS.openai;
         process.env.OPENAI_API_KEY = inputs.api_key;
-        modelClient = openai(inputs.model);
+        modelClient = openai(resolvedModel);
         break;
       case 'google':
+        resolvedModel = inputs.model || DEFAULT_MODELS.google;
         process.env.GOOGLE_GENERATIVE_AI_API_KEY = inputs.api_key;
-        modelClient = google(inputs.model);
+        modelClient = google(resolvedModel);
         break;
       case 'anthropic':
       default:
+        resolvedModel = inputs.model || DEFAULT_MODELS.anthropic;
         process.env.ANTHROPIC_API_KEY = inputs.api_key;
-        modelClient = anthropic(inputs.model);
+        modelClient = anthropic(resolvedModel);
     }
 
-    core.debug(`[Guppy] Model client initialized: ${inputs.provider}/${inputs.model}`);
+    core.debug(`[Guppy] Model client initialized: ${inputs.provider}/${resolvedModel}`);
 
     // Extract PR context
     const context = github.context;
