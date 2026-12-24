@@ -40,7 +40,6 @@ Return ONLY the fixed code, nothing else.`;
       model,
       system: codesmith,
       prompt: 'Generate the secure replacement code:',
-      temperature: 0.3,
     });
 
     const fixedCode = result.text.trim();
