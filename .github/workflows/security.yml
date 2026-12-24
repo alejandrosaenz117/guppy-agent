@@ -15,7 +15,7 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha }}
-      - uses: alejandrosaenz117/guppy-agent@v1
+      - uses: alejandrosaenz117/guppy-agent@fix/sca-and-fail-closed
         with:
           api_key: ${{ secrets.LLM_API_KEY }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
