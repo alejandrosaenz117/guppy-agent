@@ -27,18 +27,19 @@ Both `LLM_API_KEY` and `GITHUB_TOKEN` also accept the legacy `with:` input param
 | -------------------- | ---------------------------- | ----------------------------------------------- |
 | `api_key`            | —                            | Anthropic, OpenAI, or Google API key. Prefer `LLM_API_KEY` env var. |
 | `github_token`       | —                            | GitHub token. Prefer `GITHUB_TOKEN` env var (set automatically by the runner). |
-| `provider`           | `anthropic`                  | `anthropic` · `openai` · `google`               |
-| `model`              | `claude-3-5-sonnet-20241022` | Any model from the provider                     |
+| `provider`           | `anthropic`                  | `anthropic` · `openai` · `google` · `openai-compatible` |
+| `model`              | Per-provider (e.g. `claude-sonnet-4-5`) | Any model from the provider. Required when `provider` is `openai-compatible`. |
+| `base_url`           | —                             | Base URL for the `openai-compatible` provider (e.g. Groq, Ollama, Together). Required when `provider` is `openai-compatible`. |
 | `fail_on_severity`   | `high`                       | `critical` · `high` · `medium` · `low` · `none` |
 | `comment_severity_threshold` | `high` | Minimum severity for posting PR comments (`critical` · `high` · `medium` · `low` · `none`) |
 | `skeptic_pass`       | `true`                       | Run a second pass to filter false positives. Set to `false` for single-pass mode. |
-| `post_comments`      | `true`                       | Post inline PR comments for each finding. Ignored when `upload_sarif` is `true`.  |
+| `post_comments`      | `true`                       | Post inline PR comments for each finding. When `upload_sarif` is `true`, only SCA comments are posted.  |
 | `upload_sarif`       | `false`                      | Upload findings to GitHub Advanced Security. Requires GHAS license.              |
 | `sca_enabled`        | `true`                       | Enable SCA scanning                                                              |
 | `sca_scanner`        | `osv`                        | Scanner to use (`osv`)                                                           |
 | `sca_reachability`   | `true`                       | Enable LLM reachability analysis                                                 |
 | `sca_reachability_threshold` | `high`              | Minimum severity for call-site analysis                                          |
-| `sca_reachability_confidence_threshold` | `2`       | Minimum confidence to block build (1–3)                                          |
+| `sca_reachability_confidence_threshold` | `3`       | Confidence needed for `unreachable` to unblock (1–3)                                          |
 
 ## SCA Outputs
 
@@ -69,16 +70,25 @@ For the full list of OSV-supported ecosystems, see the [OSV ecosystem documentat
 
 When a vulnerable package is found, Guppy runs an LLM-powered reachability analysis to determine whether the vulnerable code is actually called:
 
-- **REACHABLE** — the vulnerable function is called in the diff
-- **UNCERTAIN** — the package is imported but the specific vulnerable function is not clearly visible
-- **NOT_REACHABLE** — the package is not imported in the diff
+- **reachable** — the diff shows the package or vulnerable function in use
+- **unknown** — the diff does not show enough to tell, as with a lockfile-only change
+- **unreachable** — the diff shows the package is not used in a vulnerable way
 
-Each verdict includes a confidence score (1–3):
-- **3 — Confirmed:** Direct evidence of the vulnerable call site
-- **2 — Possible:** Package is used, evidence is suggestive
-- **1 — Unlikely:** Minimal evidence, manual review recommended
+Each verdict includes a confidence score from 1 (low) to 3 (high). Analysis only sees the PR diff, not the whole codebase.
 
-Findings only block the build if `reachability_confidence >= sca_reachability_confidence_threshold` (default: 2).
+Malicious packages are rated `critical`, and reachability never unblocks them.
+
+A finding that meets `fail_on_severity` blocks the build unless it is `unreachable` with confidence of at least `sca_reachability_confidence_threshold` (default: 3). Lower it to 2 for less noise, at the risk of passing a PR when the vulnerable call is in code it did not change.
+
+### Severity
+
+Severity comes from the advisory's CVSS 3.x score, or its published rating. An advisory with neither is treated as `high`, and an informational one (such as an unmaintained package) as `low`.
+
+## When a scan cannot run
+
+The build fails if the first LLM pass fails (for example an expired API key, a rate limit or an unreadable response) or if OSV cannot be queried. A scan that errors never passes as clean.
+
+The code scan reads only the first 500KB of a diff. A larger diff fails the build. Dependency scanning always reads the whole diff.
 
 ## How it works
 

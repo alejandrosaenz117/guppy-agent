@@ -189,14 +189,12 @@ index abc123..def456 100644
       assert.equal(result[1].file, 'package-lock.json');
     });
 
-    it('catches adapter errors and returns empty array', async () => {
+    it('propagates adapter errors so an unscanned PR does not pass', async () => {
       adapter = new MockScannerAdapter([], true); // Should throw
       auditor = new ScaAuditor(adapter, null);
 
       const diff = createPackageLockDiff({ lodash: '4.17.20' });
-      const result = await auditor.audit(diff);
-
-      assert.deepEqual(result, []);
+      await assert.rejects(auditor.audit(diff));
     });
 
     it('handles yarn.lock lockfile path', async () => {

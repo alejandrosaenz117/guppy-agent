@@ -2,19 +2,27 @@ import * as core from '@actions/core';
 import * as github from '@actions/github';
 import { Guppy } from './guppy.js';
 import { scrubber } from './scrubber.js';
-import { enrichFinding, formatScaComment, isValidCveId } from './enricher.js';
+import { enrichFinding, formatScaComment } from './enricher.js';
 import { findingsToSarif } from './sarif.js';
 import { ActionInputsSchema, SEVERITY_ORDER, Finding } from './types.js';
 import { ScaAuditor } from './sca/index.js';
 import { ScaHunter } from './sca/hunter.js';
 import { OsvAdapter } from './sca/adapters/osv.js';
 import { extractPackagesFromDiff } from './sca/lockfile.js';
+import { planScaComments, scaMarker } from './sca/comments.js';
+import { isBlockingScaFinding } from './sca/policy.js';
 import type { ScaFinding } from './types.js';
 import { gzipSync } from 'zlib';
 import { extractTouchedLines, isStaleComment } from './diff.js';
 import { anthropic } from '@ai-sdk/anthropic';
-import { openai } from '@ai-sdk/openai';
+import { openai, createOpenAI } from '@ai-sdk/openai';
 import { google } from '@ai-sdk/google';
+
+const DEFAULT_MODELS: Record<'anthropic' | 'openai' | 'google', string> = {
+  anthropic: 'claude-sonnet-4-5',
+  openai: 'gpt-5',
+  google: 'gemini-2.5-pro',
+};
 
 async function resolveStaleComment(
   octokit: ReturnType<typeof github.getOctokit>,
@@ -66,7 +74,8 @@ async function main() {
     }
     core.setSecret(api_key);
     const provider = core.getInput('provider') || 'anthropic';
-    const model = core.getInput('model') || 'claude-3-5-sonnet-20241022';
+    const model = core.getInput('model') || undefined;
+    const base_url = core.getInput('base_url') || undefined;
     const skeptic_pass = core.getBooleanInput('skeptic_pass');
     const post_comments = core.getBooleanInput('post_comments');
     const fail_on_severity = core.getInput('fail_on_severity') || 'high';
@@ -80,13 +89,14 @@ async function main() {
     const sca_scanner = core.getInput('sca_scanner') || 'osv';
     const sca_reachability = core.getBooleanInput('sca_reachability');
     const sca_reachability_threshold = core.getInput('sca_reachability_threshold') || 'high';
-    const sca_reachability_confidence_threshold = parseInt(core.getInput('sca_reachability_confidence_threshold') || '2', 10) as 1 | 2 | 3;
+    const sca_reachability_confidence_threshold = parseInt(core.getInput('sca_reachability_confidence_threshold') || '3', 10) as 1 | 2 | 3;
 
     // Validate inputs
     const inputs = ActionInputsSchema.parse({
       api_key,
       provider,
       model,
+      base_url,
       skeptic_pass,
       post_comments,
       fail_on_severity,
@@ -102,22 +112,39 @@ async function main() {
 
     // Set API key in environment and select model client
     let modelClient;
+    let resolvedModel: string;
     switch (inputs.provider) {
+      case 'openai-compatible':
+        if (!inputs.base_url) {
+          throw new Error('[Guppy] Error: "base_url" is required when provider is "openai-compatible"');
+        }
+        if (!inputs.model) {
+          throw new Error('[Guppy] Error: "model" is required when provider is "openai-compatible"');
+        }
+        resolvedModel = inputs.model;
+        // .chat() targets the Chat Completions API — the endpoint third-party
+        // OpenAI-compatible servers (Groq, Ollama, etc.) actually implement,
+        // unlike the default call signature which uses OpenAI's Responses API.
+        modelClient = createOpenAI({ apiKey: inputs.api_key, baseURL: inputs.base_url }).chat(resolvedModel);
+        break;
       case 'openai':
+        resolvedModel = inputs.model || DEFAULT_MODELS.openai;
         process.env.OPENAI_API_KEY = inputs.api_key;
-        modelClient = openai(inputs.model);
+        modelClient = openai(resolvedModel);
         break;
       case 'google':
+        resolvedModel = inputs.model || DEFAULT_MODELS.google;
         process.env.GOOGLE_GENERATIVE_AI_API_KEY = inputs.api_key;
-        modelClient = google(inputs.model);
+        modelClient = google(resolvedModel);
         break;
       case 'anthropic':
       default:
+        resolvedModel = inputs.model || DEFAULT_MODELS.anthropic;
         process.env.ANTHROPIC_API_KEY = inputs.api_key;
-        modelClient = anthropic(inputs.model);
+        modelClient = anthropic(resolvedModel);
     }
 
-    core.debug(`[Guppy] Model client initialized: ${inputs.provider}/${inputs.model}`);
+    core.debug(`[Guppy] Model client initialized: ${inputs.provider}/${resolvedModel}`);
 
     // Extract PR context
     const context = github.context;
@@ -149,18 +176,20 @@ async function main() {
       ? rawDiff.slice(0, MAX_DIFF_BYTES) + '\n[Guppy] Warning: Diff truncated at 500KB.'
       : rawDiff;
 
+    const truncated = rawDiff.length > MAX_DIFF_BYTES;
     const touchedLines = extractTouchedLines(truncatedDiff);
 
-    // Extract packages from raw diff BEFORE scrubbing
+    // Extract packages from the full raw diff BEFORE scrubbing: dependency scanning costs
+    // no LLM tokens, so the size limit does not apply to it
     // This prevents secretlint redaction from corrupting version strings
-    const rawPackages = extractPackagesFromDiff(truncatedDiff);
+    const rawPackages = extractPackagesFromDiff(rawDiff);
 
     // Scrub secrets before sending to LLM
     const scrubbedDiff = await scrubber.scrub(truncatedDiff);
     core.info(`[Guppy] Scrubbed diff size: ${scrubbedDiff.length} bytes. Proceeding to analysis...`);
 
     // Run SAST and SCA pipelines in parallel
-    const guppy = new Guppy(modelClient, inputs.skeptic_pass);
+    const guppy = new Guppy(modelClient, inputs.skeptic_pass, inputs.sca_enabled);
     core.info('[Guppy] Starting SAST Hunter pass...');
 
     let scaAuditor: ScaAuditor | null = null;
@@ -169,7 +198,7 @@ async function main() {
       const hunter = inputs.sca_reachability
         ? new ScaHunter(modelClient, inputs.sca_reachability_threshold)
         : null;
-      scaAuditor = new ScaAuditor(adapter, hunter, rawPackages);
+      scaAuditor = new ScaAuditor(adapter, hunter, rawPackages, rawDiff);
     }
 
     const [findings, scaFindings] = await Promise.all([
@@ -184,12 +213,13 @@ async function main() {
     delete process.env.OPENAI_API_KEY;
     delete process.env.GOOGLE_GENERATIVE_AI_API_KEY;
 
+    // No early return when clean: earlier comments still need resolving and outputs setting
     if (findings.length === 0 && scaFindings.length === 0) {
       core.info('[Guppy] No vulnerabilities detected.');
-      return;
+    } else {
+      core.warning(`[Guppy] Calculation: ${findings.length} potential vulnerabilities identified.`);
     }
 
-    core.warning(`[Guppy] Calculation: ${findings.length} potential vulnerabilities identified.`);
 
     // Compute comment severity threshold once for both SAST and SCA
     const commentThreshold = SEVERITY_ORDER[inputs.comment_severity_threshold as keyof typeof SEVERITY_ORDER];
@@ -260,7 +290,8 @@ async function main() {
       const staleGuppyComments = guppyComments.filter((c: any) =>
         isStaleComment(c, commentableFindings.map((f) => ({ file: f.file, line: f.line })), touchedLines)
       );
-      if (headShaValid && staleGuppyComments.length > 0) {
+      // A truncated code scan cannot show that an earlier finding is gone
+      if (headShaValid && !truncated && staleGuppyComments.length > 0) {
         await Promise.all(staleGuppyComments.map((stale) =>
           resolveStaleComment(octokit, repo.owner, repo.repo, stale, headSha)
         ));
@@ -306,39 +337,35 @@ async function main() {
         (c: any) => c.user?.login === 'github-actions[bot]' && c.body?.startsWith('⚠️')
       );
 
-      for (const finding of commentableScaFindings) {
-        const body = formatScaComment(finding);
-        const existing = guppyScaComments.find(
-          (c: any) => c.path === finding.file && c.body?.includes(finding.vulnerability.id)
-        );
-        if (existing) {
-          await (octokit.rest.pulls as any).updateReviewComment({
-            owner: repo.owner, repo: repo.repo, comment_id: existing.id, body,
-          }).catch((err: any) => {
-            core.warning(`[Guppy SCA] Failed to update comment for ${finding.vulnerability.id}: ${err.message}`);
-          });
-        } else {
-          await (octokit.rest.pulls as any).createReviewComment({
-            owner: repo.owner, repo: repo.repo, pull_number: prNumber, body,
-            commit_id: headSha,
-            path: finding.file, line: 1,
-          }).catch((err: any) => {
-            core.warning(`[Guppy SCA] Failed to post comment for ${finding.vulnerability.id}: ${err.message}`);
-          });
-        }
+      const plan = planScaComments<any>(guppyScaComments, commentableScaFindings);
+      const scaBody = (f: ScaFinding) => `${formatScaComment(f)}\n\n${scaMarker(f)}`;
+
+      for (const { comment, finding } of plan.update) {
+        await (octokit.rest.pulls as any).updateReviewComment({
+          owner: repo.owner, repo: repo.repo, comment_id: comment.id, body: scaBody(finding),
+        }).catch((err: any) => {
+          core.warning(`[Guppy SCA] Failed to update comment for ${finding.vulnerability.id}: ${err.message}`);
+        });
       }
 
-      const staleScaComments = guppyScaComments.filter((c: any) => {
-        if (commentableScaFindings.some(
-          (f) => isValidCveId(f.vulnerability.id) && c.body?.includes(f.vulnerability.id)
-        )) return false;
-        return touchedLines.has(c.path);
-      });
-      if (headShaValid && staleScaComments.length > 0) {
-        await Promise.all(staleScaComments.map((stale) =>
-          resolveStaleComment(octokit, repo.owner, repo.repo, stale, headSha)
-        ));
+      for (const finding of plan.create) {
+        if (!finding.file || !finding.line) {
+          core.warning(`[Guppy SCA] No diff line to comment on for ${finding.vulnerability.id} in ${finding.package.name}`);
+          continue;
+        }
+        await (octokit.rest.pulls as any).createReviewComment({
+          owner: repo.owner, repo: repo.repo, pull_number: prNumber, body: scaBody(finding),
+          commit_id: headSha,
+          path: finding.file, line: finding.line,
+        }).catch((err: any) => {
+          core.warning(`[Guppy SCA] Failed to post comment for ${finding.vulnerability.id}: ${err.message}`);
+        });
       }
+
+      const staleScaComments = headShaValid ? plan.stale : [];
+      await Promise.all(staleScaComments.map((stale) =>
+        resolveStaleComment(octokit, repo.owner, repo.repo, stale, headSha)
+      ));
 
       core.info(`[Guppy SCA] ${commentableScaFindings.length} comment(s) active, ${staleScaComments.length} stale comment(s) resolved.`);
     }
@@ -349,13 +376,9 @@ async function main() {
       (f) => SEVERITY_ORDER[f.severity as keyof typeof SEVERITY_ORDER] >= severityThreshold
     );
 
-    // Filter SCA findings by severity and confidence threshold
-    const scaBlockingFindings = scaFindings.filter((f) => {
-      const meetsSeverity = SEVERITY_ORDER[f.vulnerability.severity as keyof typeof SEVERITY_ORDER] >= severityThreshold;
-      if (!meetsSeverity) return false;
-      if (f.confidence === null || f.confidence === undefined) return true;
-      return f.confidence >= inputs.sca_reachability_confidence_threshold;
-    });
+    const scaBlockingFindings = scaFindings.filter((f) =>
+      isBlockingScaFinding(f, severityThreshold, inputs.sca_reachability_confidence_threshold)
+    );
 
     core.setOutput('findings_count', findings.length);
     core.setOutput('blocking_count', blockingFindings.length);
@@ -386,6 +409,11 @@ async function main() {
         core.error(`  - [${f.vulnerability.severity}] ${f.vulnerability.id} in ${f.package.name}${reachLabel}`);
       });
       core.setFailed('[Guppy] Build blocked by security findings.');
+    }
+
+    // Set last, so that everything that was scanned is still reported
+    if (truncated) {
+      core.setFailed(`[Guppy] Diff is over ${MAX_DIFF_BYTES / 1000}KB: part of it was not scanned for code vulnerabilities.`);
     }
   } catch (error) {
     if (error instanceof Error) {

@@ -76,10 +76,9 @@ describe('Guppy.audit()', () => {
     assert.deepEqual(findings, []);
   });
 
-  it('returns empty array when model API fails', async () => {
+  it('throws when the model API fails, so the build cannot pass unscanned', async () => {
     const guppy = new Guppy(makeFailingModel());
-    const findings = await guppy.audit('const password = "hunter2";');
-    assert.deepEqual(findings, []);
+    await assert.rejects(guppy.audit('const password = "hunter2";'), /Hunter pass failed: API unavailable/);
   });
 
   it('returns findings array with correct shape when vulnerabilities found', async () => {
@@ -242,7 +241,7 @@ describe('Guppy.audit()', () => {
     assert.equal(callCount, 2, 'model should be called twice (hunter + skeptic)');
   });
 
-  it('returns empty array when model fails during tool call loop', async () => {
+  it('throws when the model fails during tool call loop', async () => {
     let callCount = 0;
     const failAfterToolCall: LanguageModel = {
       specificationVersion: 'v2',
@@ -270,8 +269,7 @@ describe('Guppy.audit()', () => {
     } as unknown as LanguageModel;
 
     const guppy = new Guppy(failAfterToolCall);
-    const findings = await guppy.audit('const x = 1;');
-    assert.deepEqual(findings, []);
+    await assert.rejects(guppy.audit('const x = 1;'), /Hunter pass failed/);
   });
 
   it('preserves fix_snippet from hunter findings through audit()', async () => {

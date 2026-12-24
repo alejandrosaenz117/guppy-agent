@@ -183,10 +183,25 @@ describe('ActionInputsSchema', () => {
   });
 
   it('accepts all valid providers', () => {
-    for (const provider of ['anthropic', 'openai', 'google']) {
+    for (const provider of ['anthropic', 'openai', 'google', 'openai-compatible']) {
       const result = ActionInputsSchema.safeParse({ ...validInputs, provider });
       assert.ok(result.success, `provider '${provider}' should be valid`);
     }
+  });
+
+  it('accepts inputs without a model (per-provider default applies downstream)', () => {
+    const { model, ...rest } = validInputs;
+    const result = ActionInputsSchema.safeParse(rest);
+    assert.ok(result.success);
+  });
+
+  it('accepts a base_url for the openai-compatible provider', () => {
+    const result = ActionInputsSchema.safeParse({
+      ...validInputs,
+      provider: 'openai-compatible',
+      base_url: 'https://api.groq.com/openai/v1',
+    });
+    assert.ok(result.success);
   });
 
   it('rejects model names longer than 200 chars', () => {
@@ -312,10 +327,10 @@ describe('ActionInputsSchema SCA fields', () => {
     assert.equal(result.data?.sca_reachability_threshold, 'high');
   });
 
-  it('defaults sca_reachability_confidence_threshold to 2 when omitted', () => {
+  it('defaults sca_reachability_confidence_threshold to 3 when omitted', () => {
     const result = ActionInputsSchema.safeParse(validInputs);
     assert.ok(result.success);
-    assert.equal(result.data?.sca_reachability_confidence_threshold, 2);
+    assert.equal(result.data?.sca_reachability_confidence_threshold, 3);
   });
 
   it('accepts valid sca_reachability_confidence_threshold values 1, 2, 3', () => {
