@@ -45,28 +45,65 @@ function mapDatabaseSeverity(severity: string | undefined): string | undefined {
 }
 
 /**
- * Extracts CVE ID from aliases array
- * Prefers CVE- format, falls back to GHSA- format
+ * Picks the ID used to report a vulnerability and to merge duplicate records.
+ * Prefers CVE, then GHSA, then the record's own ID.
  */
-function extractCveId(aliases: string[] | undefined): string | undefined {
-  if (!aliases || aliases.length === 0) {
-    return undefined;
-  }
+function canonicalId(vuln: OsvRecord): string {
+  const ids = [vuln.id, ...(vuln.aliases ?? [])];
+  return ids.find(id => id.startsWith('CVE-'))
+    ?? ids.find(id => id.startsWith('GHSA-'))
+    ?? vuln.id;
+}
 
-  // Prefer CVE- IDs
-  const cveId = aliases.find(alias => alias.startsWith('CVE-'));
-  if (cveId) {
-    return cveId;
-  }
+const CVSS3_WEIGHTS: Record<string, Record<string, number>> = {
+  AV: { N: 0.85, A: 0.62, L: 0.55, P: 0.2 },
+  AC: { L: 0.77, H: 0.44 },
+  UI: { N: 0.85, R: 0.62 },
+  C: { H: 0.56, L: 0.22, N: 0 },
+  I: { H: 0.56, L: 0.22, N: 0 },
+  A: { H: 0.56, L: 0.22, N: 0 },
+};
 
-  // Fall back to GHSA- IDs
-  const ghsaId = aliases.find(alias => alias.startsWith('GHSA-'));
-  if (ghsaId) {
-    return ghsaId;
-  }
+/**
+ * Computes the CVSS 3.x base score from a vector string.
+ * OSV publishes vectors, not numeric scores.
+ */
+export function cvss3BaseScore(vector: string): number | undefined {
+  if (!vector.startsWith('CVSS:3.')) return undefined;
+  const m: Record<string, string> = Object.fromEntries(vector.split('/').map(part => part.split(':')));
+  const changed = m.S === 'C';
+  const pr = ({ N: 0.85, L: changed ? 0.68 : 0.62, H: changed ? 0.5 : 0.27 } as Record<string, number>)[m.PR];
+  const [av, ac, ui, c, i, a] = ['AV', 'AC', 'UI', 'C', 'I', 'A'].map(k => CVSS3_WEIGHTS[k][m[k]]);
+  if ([av, ac, pr, ui, c, i, a].some(w => w === undefined)) return undefined;
 
-  // Return first alias as last resort
-  return aliases[0];
+  const iss = 1 - (1 - c) * (1 - i) * (1 - a);
+  const impact = changed
+    ? 7.52 * (iss - 0.029) - 3.25 * Math.pow(iss - 0.02, 15)
+    : 6.42 * iss;
+  if (impact <= 0) return 0;
+
+  const exploitability = 8.22 * av * ac * pr * ui;
+  const raw = Math.min((changed ? 1.08 : 1) * (impact + exploitability), 10);
+  // Round up to one decimal, tolerating floating point noise (CVSS 3.1 Appendix A)
+  const scaled = Math.round(raw * 100000);
+  return scaled % 10000 === 0 ? scaled / 100000 : (Math.floor(scaled / 10000) + 1) / 10;
+}
+
+function cvssScoreOf(vuln: OsvRecord): number | undefined {
+  for (const entry of vuln.severity ?? []) {
+    const score = cvss3BaseScore(entry.score);
+    if (score !== undefined) return score;
+  }
+  return undefined;
+}
+
+/** Severity as stated by the record, or undefined if it states none. */
+function statedSeverity(vuln: OsvRecord): string | undefined {
+  const stated = mapCvssToSeverity(cvssScoreOf(vuln))
+    ?? mapDatabaseSeverity(vuln.database_specific?.severity as string | undefined);
+  if (stated) return stated;
+  // Informational advisories (e.g. RustSec "unmaintained") are not exploitable flaws
+  return vuln.affected?.some(a => a.database_specific?.informational) ? 'low' : undefined;
 }
 
 /**
@@ -93,216 +130,185 @@ function extractCweIds(databaseSpecific: unknown): string[] {
   return cweIds;
 }
 
+function normalizeName(name: string): string {
+  return name.toLowerCase().replace(/[_.]/g, '-');
+}
+
+function compareVersions(a: string, b: string): number {
+  const parts = (v: string) => v.replace(/^v/, '').split(/[.\-+]/);
+  const x = parts(a);
+  const y = parts(b);
+  for (let i = 0; i < Math.max(x.length, y.length); i++) {
+    const diff = (x[i] ?? '0').localeCompare(y[i] ?? '0', 'en', { numeric: true });
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
 /**
- * Extracts the fixed version from a vulnerability's affected ranges
+ * Finds the fix for the release branch that contains the installed version.
  */
-function extractFixedVersion(affected: unknown[]): string | undefined {
-  if (!Array.isArray(affected) || affected.length === 0) {
-    return undefined;
-  }
-
-  // Get the first affected range
-  const range = affected[0];
-  if (!range || typeof range !== 'object') {
-    return undefined;
-  }
-
-  const rangeObj = range as Record<string, unknown>;
-  const events = rangeObj.events;
-
-  if (!Array.isArray(events)) {
-    return undefined;
-  }
-
-  // Look for the first fixed event
-  for (const event of events) {
-    if (!event || typeof event !== 'object') {
-      continue;
-    }
-
-    const eventObj = event as Record<string, unknown>;
-    if (eventObj.fixed && typeof eventObj.fixed === 'string') {
-      return eventObj.fixed;
+function extractFixedVersion(vuln: OsvRecord, pkg: DetectedPackage): string | undefined {
+  const entries = (vuln.affected ?? []).filter(
+    a => normalizeName(a.package?.name ?? '') === normalizeName(pkg.name)
+  );
+  for (const range of entries.flatMap(a => a.ranges ?? [])) {
+    if (range.type === 'GIT') continue;
+    let introduced: string | undefined;
+    for (const event of range.events ?? []) {
+      if (event.introduced !== undefined) {
+        introduced = event.introduced;
+      } else if (event.fixed && introduced !== undefined) {
+        const afterStart = introduced === '0' || compareVersions(pkg.version, introduced) >= 0;
+        if (afterStart && compareVersions(pkg.version, event.fixed) < 0) return event.fixed;
+        introduced = undefined;
+      }
     }
   }
-
   return undefined;
 }
 
 /**
  * OSV (Open Source Vulnerability) Scanner Adapter
- * Implements the ScannerAdapter interface to query OSV's vulnerability database
+ * Implements the ScannerAdapter interface to query OSV's vulnerability database.
+ *
+ * All failures throw: a scan that could not run must not look like a clean scan.
  */
 export class OsvAdapter implements ScannerAdapter {
-  private readonly apiUrl = 'https://api.osv.dev/v1/querybatch';
+  private readonly apiUrl = 'https://api.osv.dev/v1';
 
-  /**
-   * Scans packages for vulnerabilities using the OSV Batch Query API
-   */
   async scan(packages: DetectedPackage[]): Promise<OsvVulnerability[]> {
     if (!packages || packages.length === 0) {
       return [];
     }
 
-    try {
-      const response = await this.queryOsvBatch(packages);
-      return this.mapOsvResponseToVulnerabilities(response, packages);
-    } catch (error) {
-      console.warn('OSV Scanner error:', error instanceof Error ? error.message : String(error));
-      return [];
-    }
+    // querybatch returns only IDs; the full records are fetched separately
+    const idsPerPackage = await this.queryIds(packages);
+    const records = await this.fetchRecords([...new Set(idsPerPackage.flat())]);
+
+    return packages.flatMap((pkg, i) =>
+      this.toVulnerabilities(idsPerPackage[i].map(id => records.get(id)!), pkg)
+    );
   }
 
-  /**
-   * Calls the OSV Batch Query API with chunking (100 packages per request)
-   */
-  private async queryOsvBatch(packages: DetectedPackage[]): Promise<OsvBatchResponse> {
-    const CHUNK_SIZE = 100;
-    const allVulns: OsvBatchResult[] = [];
+  private async request(path: string, body?: unknown): Promise<unknown> {
+    const response = await globalThis.fetch(`${this.apiUrl}/${path}`, {
+      ...(body ? {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      } : {}),
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!response.ok) {
+      throw new Error(`OSV API error: ${response.status} ${response.statusText}`);
+    }
+    return response.json();
+  }
 
-    for (let i = 0; i < packages.length; i += CHUNK_SIZE) {
-      const chunk = packages.slice(i, i + CHUNK_SIZE);
-      const queries = chunk.map(pkg => ({
+  /** Returns the vulnerability IDs for each package, in input order, following pagination. */
+  private async queryIds(packages: DetectedPackage[]): Promise<string[][]> {
+    const CHUNK_SIZE = 100;
+    const ids: string[][] = packages.map(() => []);
+    let pending: Array<{ index: number; page_token?: string }> = packages.map((_, index) => ({ index }));
+
+    while (pending.length > 0) {
+      const chunk = pending.slice(0, CHUNK_SIZE);
+      pending = pending.slice(CHUNK_SIZE);
+
+      const queries = chunk.map(({ index, page_token }) => ({
         package: {
-          name: pkg.name,
-          ecosystem: this.mapEcosystem(pkg.ecosystem),
+          name: packages[index].name,
+          ecosystem: this.mapEcosystem(packages[index].ecosystem),
         },
-        version: pkg.version,
+        version: packages[index].version,
+        ...(page_token ? { page_token } : {}),
       }));
 
-      const response = await globalThis.fetch(this.apiUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ queries }),
-        signal: AbortSignal.timeout(15_000),
+      const { results } = OsvBatchResponseSchema.parse(await this.request('querybatch', { queries }));
+      if (results.length !== chunk.length) {
+        throw new Error(`OSV returned ${results.length} results for ${chunk.length} queries`);
+      }
+
+      results.forEach((result, i) => {
+        const { index } = chunk[i];
+        ids[index].push(...(result.vulns ?? []).map(v => v.id));
+        if (result.next_page_token) {
+          pending.push({ index, page_token: result.next_page_token });
+        }
       });
-
-      if (!response.ok) {
-        throw new Error(`OSV API error: ${response.status} ${response.statusText}`);
-      }
-
-      const rawResult = await response.json();
-
-      // Validate OSV response against schema
-      let result: OsvBatchResponse;
-      try {
-        result = OsvBatchResponseSchema.parse(rawResult);
-      } catch (error) {
-        const schemaError = error instanceof z.ZodError ? error.message : String(error);
-        console.warn('[OSV] Response validation failed:', schemaError);
-        continue;
-      }
-
-      if (result.results) {
-        allVulns.push(...result.results);
-      }
-
-      // Add delay between chunks to avoid rate limiting (100ms)
-      if (i + CHUNK_SIZE < packages.length) {
-        await new Promise(resolve => setTimeout(resolve, 100));
-      }
     }
 
-    return { results: allVulns };
+    return ids;
+  }
+
+  private async fetchRecords(ids: string[]): Promise<Map<string, OsvRecord>> {
+    const CONCURRENCY = 10;
+    const records = new Map<string, OsvRecord>();
+    for (let i = 0; i < ids.length; i += CONCURRENCY) {
+      await Promise.all(ids.slice(i, i + CONCURRENCY).map(async id => {
+        const raw = await this.request(`vulns/${encodeURIComponent(id)}`);
+        records.set(id, OsvRecordSchema.parse(raw));
+      }));
+    }
+    return records;
   }
 
   /**
    * Maps ecosystem names from DetectedPackage to OSV ecosystem format
    */
   private mapEcosystem(ecosystem: string): string {
-    // Map common ecosystem names to OSV format
-    const mapping: Record<string, string> = {
-      npm: 'npm',
-      PyPI: 'PyPI',
-      Go: 'Go',
-      Cargo: 'Crates.io',
-      RubyGems: 'RubyGems',
-    };
-
-    return mapping[ecosystem] || ecosystem;
+    return ecosystem === 'Cargo' ? 'crates.io' : ecosystem;
   }
 
-  /**
-   * Maps OSV API response to OsvVulnerability array
-   */
-  private mapOsvResponseToVulnerabilities(
-    response: OsvBatchResponse,
-    packages: DetectedPackage[]
-  ): OsvVulnerability[] {
-    const vulnerabilities: OsvVulnerability[] = [];
-    const packageMap = new Map(packages.map(p => [`${p.name}|${p.version}`, p]));
-
-    if (!response.results || response.results.length === 0) {
-      return vulnerabilities;
+  /** Merges records that describe the same vulnerability into one entry each. */
+  private toVulnerabilities(records: OsvRecord[], pkg: DetectedPackage): OsvVulnerability[] {
+    const groups = new Map<string, OsvRecord[]>();
+    for (const record of records) {
+      if (record.withdrawn) continue;
+      const id = canonicalId(record);
+      groups.set(id, [...(groups.get(id) ?? []), record]);
     }
 
-    // Validate response length matches input packages (prevent CVE misattribution)
-    if (response.results.length !== packages.length) {
-      console.warn(`[OSV] Response length mismatch: got ${response.results.length} results for ${packages.length} packages`);
-    }
+    return [...groups].map(([id, group]) => {
+      // GitHub-reviewed records carry the most complete metadata
+      group.sort((a, b) => Number(b.id.startsWith('GHSA-')) - Number(a.id.startsWith('GHSA-')));
+      const rated = group.find(r => statedSeverity(r));
+      const cweIds = [...new Set(group.flatMap(r => extractCweIds(r.database_specific)))];
 
-    for (let i = 0; i < response.results.length; i++) {
-      const result = response.results[i];
-      const pkg = packages[i];
+      // Malware advisories: OSV's MAL- records, or CWE-506 (embedded malicious code)
+      const malicious = cweIds.includes('CWE-506')
+        || group.some(r => [r.id, ...(r.aliases ?? [])].some(x => x.startsWith('MAL-')));
 
-      if (!result.vulns || result.vulns.length === 0) {
-        continue;
-      }
-
-      for (const vuln of result.vulns) {
-        const mappedVuln = this.mapOsvVulnerabilityToOsvVulnerability(vuln, pkg);
-        vulnerabilities.push(mappedVuln);
-      }
-    }
-
-    return vulnerabilities;
-  }
-
-  /**
-   * Maps a single OSV vulnerability to OsvVulnerability format
-   */
-  private mapOsvVulnerabilityToOsvVulnerability(
-    osvVuln: OsvVulnerabilityData,
-    pkg: DetectedPackage
-  ): OsvVulnerability {
-    // Determine severity: CVSS score takes precedence
-    let severity = mapCvssToSeverity(osvVuln.severity?.score);
-    if (!severity) {
-      severity = mapDatabaseSeverity(osvVuln.database_specific?.severity as string | undefined);
-    }
-
-    const cweIds = extractCweIds(osvVuln.database_specific);
-
-    return {
-      id: extractCveId(osvVuln.aliases) || osvVuln.id,
-      summary: osvVuln.summary || '',
-      details: osvVuln.details || '',
-      severity,
-      affected_versions: osvVuln.affected?.map(a => (a.versions || []).join(', ')).filter(Boolean) || [],
-      cvss_score: osvVuln.severity?.score,
-      package_name: pkg.name,
-      installed_version: pkg.version,
-      fixed_version: extractFixedVersion(osvVuln.affected),
-      vulnerable_function: undefined,
-      cwe_ids: cweIds.length > 0 ? cweIds : undefined,
-    };
+      return {
+        id,
+        ...(malicious ? { malicious } : {}),
+        summary: group.find(r => r.summary)?.summary ?? '',
+        details: group.find(r => r.details)?.details ?? '',
+        // An unrated vulnerability is treated as high so it cannot slip under the thresholds
+        severity: malicious ? 'critical' : (rated && statedSeverity(rated)) ?? 'high',
+        affected_versions: group[0].affected?.map(a => (a.versions || []).join(', ')).filter(Boolean) || [],
+        cvss_score: rated && cvssScoreOf(rated),
+        package_name: pkg.name,
+        installed_version: pkg.version,
+        fixed_version: group.map(r => extractFixedVersion(r, pkg)).find(Boolean),
+        vulnerable_function: undefined,
+        cwe_ids: cweIds.length > 0 ? cweIds : undefined,
+      };
+    });
   }
 }
 
 /**
  * OSV API Response types and validation schemas
  */
-const OsvVulnerabilityDataSchema = z.object({
+const OsvRecordSchema = z.object({
   id: z.string(),
   aliases: z.array(z.string()).optional(),
   summary: z.string().optional(),
   details: z.string().optional(),
-  severity: z.object({
-    type: z.string().optional(),
-    score: z.number().optional(),
-  }).optional(),
+  withdrawn: z.string().optional(),
+  severity: z.array(z.object({ type: z.string(), score: z.string() })).optional(),
   database_specific: z.record(z.unknown()).optional(),
   affected: z.array(z.object({
     package: z.object({
@@ -310,22 +316,22 @@ const OsvVulnerabilityDataSchema = z.object({
       name: z.string().optional(),
     }).optional(),
     versions: z.array(z.string()).optional(),
-    events: z.array(z.object({
-      introduced: z.string().optional(),
-      fixed: z.string().optional(),
+    database_specific: z.record(z.unknown()).optional(),
+    ranges: z.array(z.object({
+      type: z.string().optional(),
+      events: z.array(z.object({
+        introduced: z.string().optional(),
+        fixed: z.string().optional(),
+      })).optional(),
     })).optional(),
   })).optional(),
 });
 
-const OsvBatchResultSchema = z.object({
-  vulns: z.array(OsvVulnerabilityDataSchema).optional(),
-});
-
 const OsvBatchResponseSchema = z.object({
-  results: z.array(OsvBatchResultSchema).optional(),
+  results: z.array(z.object({
+    vulns: z.array(z.object({ id: z.string() })).optional(),
+    next_page_token: z.string().optional(),
+  })),
 });
 
-interface OsvBatchResponse extends z.infer<typeof OsvBatchResponseSchema> {}
-interface OsvBatchResult extends z.infer<typeof OsvBatchResultSchema> {}
-interface OsvVulnerabilityData extends z.infer<typeof OsvVulnerabilityDataSchema> {}
-
+type OsvRecord = z.infer<typeof OsvRecordSchema>;

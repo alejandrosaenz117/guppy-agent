@@ -57,13 +57,17 @@ function extractFilename(line: string): string {
   return aPath;
 }
 
+function baseName(path: string): string {
+  return path.split('/').pop()!.toLowerCase();
+}
+
 /**
  * Detect the package ecosystem from the lockfile filename.
  */
-function detectEcosystem(filename: string): string | null {
+export function detectEcosystem(filename: string): string | null {
   if (!filename) return null;
 
-  const lowerFilename = filename.toLowerCase();
+  const lowerFilename = baseName(filename);
 
   // npm
   if (lowerFilename === 'package-lock.json') return 'npm';
@@ -95,7 +99,7 @@ function parsePackagesForEcosystem(
   lines: string[],
   filename: string
 ): DetectedPackage[] {
-  const lowerFilename = filename.toLowerCase();
+  const lowerFilename = baseName(filename);
 
   if (lowerFilename === 'package-lock.json') {
     return parseNpmPackageLock(lines, ecosystem);
@@ -133,63 +137,54 @@ function parsePackagesForEcosystem(
 }
 
 /**
- * Parse npm package-lock.json format.
+ * Returns the line without its diff marker.
+ */
+function stripMarker(line: string): string {
+  return /^[+\- ]/.test(line) ? line.substring(1) : line;
+}
+
+/**
+ * Turns a package-lock key into a package name.
+ * Returns undefined for the root project and local workspaces.
+ */
+function npmNameFromKey(key: string): string | undefined {
+  const marker = 'node_modules/';
+  const at = key.lastIndexOf(marker);
+  if (at !== -1) return key.slice(at + marker.length);
+  // v1 lockfiles use bare names; a slash without a scope is a workspace path
+  if (!key || (key.includes('/') && !key.startsWith('@'))) return undefined;
+  return key;
+}
+
+/**
+ * Parse npm package-lock.json (v1, v2 and v3).
  * Format:
- *   "package-name": {
+ *   "node_modules/package-name": {
  *     "version": "1.2.3",
  *
- * Strategy: Find added version lines and track back to find the package name in either added or context lines.
+ * Strategy: for each added version line, walk back within the hunk to the object that owns it.
  */
 function parseNpmPackageLock(lines: string[], ecosystem: string): DetectedPackage[] {
   const packages: DetectedPackage[] = [];
 
-  // Extract only the content without diff markers for processing
-  const cleanLines = lines.map(line => {
-    if (line.startsWith('+') || line.startsWith('-')) {
-      return line.substring(1);
-    }
-    return line;
-  });
-
-  // Build a map of package names with their line numbers
-  const packageNames: Map<number, string> = new Map();
-  for (let i = 0; i < cleanLines.length; i++) {
-    const line = cleanLines[i];
-    const packageMatch = line.match(/"([^"]+)"\s*:\s*\{/);
-    if (packageMatch) {
-      const name = packageMatch[1];
-      if (name !== 'dependencies' && name !== 'devDependencies' && name !== 'optionalDependencies') {
-        packageNames.set(i, name);
-      }
-    }
-  }
-
-  // Find version lines in added changes
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    // Only process added lines
-    if (!line.startsWith('+') || line.startsWith('+++')) {
-      continue;
-    }
+    if (!lines[i].startsWith('+') || lines[i].startsWith('+++')) continue;
+    const version = lines[i].match(/^\+\s*"version"\s*:\s*"([^"]+)"/)?.[1];
+    if (!version) continue;
 
-    const cleanedLine = line.substring(1);
-    const versionMatch = cleanedLine.match(/"version"\s*:\s*"([^"]+)"/);
-
-    if (versionMatch) {
-      const version = versionMatch[1];
-
-      // Find the nearest package name before this line in cleanLines
-      let packageName: string | undefined;
-      for (let j = i - 1; j >= Math.max(0, i - 30); j--) {
-        if (packageNames.has(j)) {
-          packageName = packageNames.get(j);
-          break;
-        }
+    let alias: string | undefined;
+    for (let j = i - 1; j >= 0 && !lines[j].startsWith('@@'); j--) {
+      if (lines[j].startsWith('-')) continue;
+      const line = stripMarker(lines[j]);
+      // Aliased installs record the real package name beside the version
+      alias ??= line.match(/^\s*"name"\s*:\s*"([^"]+)"/)?.[1];
+      const key = line.match(/^\s*"([^"]*)"\s*:\s*\{/)?.[1];
+      if (key === undefined) continue;
+      const name = npmNameFromKey(key);
+      if (name && name !== 'dependencies') {
+        packages.push({ name: alias ?? name, version, ecosystem });
       }
-
-      if (packageName) {
-        packages.push({ name: packageName, version, ecosystem });
-      }
+      break;
     }
   }
 
@@ -197,80 +192,55 @@ function parseNpmPackageLock(lines: string[], ecosystem: string): DetectedPackag
 }
 
 /**
- * Parse yarn.lock format.
+ * Parse yarn.lock, classic and berry.
  * Format:
- *   package-name@version:
- *     version "1.2.3"
+ *   "@scope/name@^1.0.0", "@scope/name@^1.1.0":
+ *     version "1.2.3"          (berry: version: 1.2.3)
  */
 function parseYarnLock(lines: string[], ecosystem: string): DetectedPackage[] {
   const packages: DetectedPackage[] = [];
+  let name: string | undefined;
 
   for (const line of lines) {
-    // Only process added lines
-    if (line.startsWith('-') || line.startsWith('@@')) {
+    if (line.startsWith('-') || line.startsWith('+++')) continue;
+    if (line.startsWith('@@')) {
+      name = undefined;
+      continue;
+    }
+    const clean = stripMarker(line);
+
+    // Entry headers are the only unindented lines ending in a colon
+    if (/^[^\s#].*:\s*$/.test(clean)) {
+      const header = clean.match(/^"?((?:@[^/@"]+\/)?[^@",\s]+)@([^",]+)/);
+      // Workspace entries are local code; npm aliases name the real package after "npm:"
+      const alias = header?.[2].match(/^npm:((?:@[^/@]+\/)?[^@]+)@/)?.[1];
+      name = !header || header[2].startsWith('workspace:') ? undefined : alias ?? header[1];
       continue;
     }
 
-    // Remove diff markers
-    const cleanLine = line.startsWith('+') && !line.startsWith('+++') ? line.substring(1) : line;
-
-    // Match lines like: "package-name@1.2.3:" or "package-name@^1.0.0:"
-    const match = cleanLine.match(/^"?([^"@]+)@([^":]+)"?:/);
-    if (match) {
-      const name = match[1];
-      const versionSpec = match[2];
-      // For yarn.lock, we extract the actual version from the version field or use the spec
-      packages.push({ name, version: versionSpec, ecosystem });
-    }
-  }
-
-  return packages;
-}
-
-/**
- * Parse pnpm-lock.yaml format.
- * Format:
- *   dependencies:
- *     package-name: 1.2.3
- * Or with spec:
- *     package-name: specifier
- * And resolutions:
- *   /package-name@1.2.3:
- */
-function parsePnpmLock(lines: string[], ecosystem: string): DetectedPackage[] {
-  const packages: DetectedPackage[] = [];
-
-  for (const line of lines) {
-    // Only process added lines
-    if (line.startsWith('-') || line.startsWith('@@')) {
-      continue;
-    }
-
-    // Remove diff markers
-    const cleanLine = line.startsWith('+') && !line.startsWith('+++') ? line.substring(1) : line;
-
-    // Match direct dependencies format: "  package-name: version"
-    const depMatch = cleanLine.match(/^\s*([^:\s]+):\s*(.+)$/);
-    if (depMatch) {
-      const name = depMatch[1];
-      const versionSpec = depMatch[2].trim();
-
-      // Only add if it looks like a version (not section headers)
-      if (versionSpec && !versionSpec.startsWith('#') && name !== 'dependencies' && name !== 'devDependencies') {
-        packages.push({ name, version: versionSpec, ecosystem });
-      }
-    }
-
-    // Match resolutions format: "/package-name@version:"
-    const resMatch = cleanLine.match(/^\/([^@]+)@([^:]+):/);
-    if (resMatch) {
-      const name = resMatch[1];
-      const version = resMatch[2];
+    const version = line.startsWith('+') && clean.match(/^\s+version:?\s+"?([^"\s]+)"?/)?.[1];
+    if (version && name) {
       packages.push({ name, version, ecosystem });
     }
   }
 
   return packages;
+}
+
+/**
+ * Parse pnpm-lock.yaml package keys that were added.
+ * Formats:
+ *   /name/1.2.3:               (v5)
+ *   /name@1.2.3(peer@2.0.0):   (v6)
+ *   '@scope/name@1.2.3': {}    (v9)
+ */
+function parsePnpmLock(lines: string[], ecosystem: string): DetectedPackage[] {
+  const key = /^\+\s*'?\/?((?:@[^/@'\s]+\/)?[^/@'\s(:]+)[@/](\d+\.\d+\.\d+[^:('_\s]*)(?:[(_].*?)?'?:(?:\s*\{\})?\s*$/;
+
+  return lines.flatMap(line => {
+    const match = line.match(key);
+    return match ? [{ name: match[1], version: match[2], ecosystem }] : [];
+  });
 }
 
 /**
@@ -321,7 +291,7 @@ function parsePipfileLock(lines: string[], ecosystem: string): DetectedPackage[]
 
       // Find the nearest package name before this line
       let packageName: string | undefined;
-      for (let j = i - 1; j >= Math.max(0, i - 30); j--) {
+      for (let j = i - 1; j >= 0; j--) {
         if (packageNames.has(j)) {
           packageName = packageNames.get(j);
           break;

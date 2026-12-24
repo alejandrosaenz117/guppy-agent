@@ -30,7 +30,7 @@ function validateAndSanitizeVersion(v: string): string | null {
  * Validates CVE/GHSA ID format
  */
 export function isValidCveId(id: string): boolean {
-  return /^(CVE|GHSA)-[\w-]+$/.test(id);
+  return /^(CVE|GHSA|PYSEC|RUSTSEC|GO|MAL)-[\w-]+$/.test(id);
 }
 
 let cweListCache: CWEEntry[] | null = null;
@@ -188,7 +188,9 @@ export function formatScaComment(finding: ScaFinding): string {
   }
 
   // Add reachability verdict if available
-  if (reachability !== null && reachability !== undefined) {
+  if (vulnerability.malicious) {
+    comment += `\n\n**Known malicious package.** Remove it: it can run on install, whether or not your code imports it.`;
+  } else if (reachability !== null && reachability !== undefined) {
     let reachabilityLine = `\n\n**Reachability:** ${reachability}`;
     if (confidence && REACHABILITY_CONFIDENCE_LABELS[confidence]) {
       const label = REACHABILITY_CONFIDENCE_LABELS[confidence];

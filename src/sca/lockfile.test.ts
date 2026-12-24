@@ -115,7 +115,7 @@ index abc123..def456 100644
       const result = extractPackagesFromDiff(diff);
       assert.equal(result.length, 1);
       assert.equal(result[0].name, 'react');
-      assert.equal(result[0].version, '^18.0.0');
+      assert.equal(result[0].version, '18.2.0');
     });
   });
 
@@ -343,6 +343,79 @@ index abc123..def456 100644
 `;
       const result = extractPackagesFromDiff(diff);
       assert.deepEqual(result, [{ name: 'bundler', version: '2.3.0', ecosystem: 'RubyGems' }]);
+    });
+  });
+
+  describe('real lockfile formats', () => {
+    const diff = (file: string, body: string) =>
+      `diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -1,6 +1,6 @@\n${body}`;
+    const found = (file: string, body: string) =>
+      extractPackagesFromDiff(diff(file, body)).map(p => `${p.name}@${p.version}`);
+
+    it('package-lock v3 keys, including nested and scoped packages', () => {
+      const body = [
+        '     "node_modules/lodash": {',
+        '-      "version": "4.17.21",',
+        '+      "version": "4.17.15",',
+        '     },',
+        '     "node_modules/a/node_modules/@babel/core": {',
+        '+      "version": "7.20.0",',
+      ].join('\n');
+      assert.deepEqual(found('package-lock.json', body), ['lodash@4.17.15', '@babel/core@7.20.0']);
+    });
+
+    it('package-lock aliases, root project and workspaces', () => {
+      const body = [
+        '     "": {',
+        '       "name": "my-app",',
+        '+      "version": "2.0.0",',
+        '     "packages/util": {',
+        '+      "version": "3.0.0",',
+        '     "node_modules/string-width-cjs": {',
+        '       "name": "string-width",',
+        '+      "version": "4.2.3",',
+      ].join('\n');
+      assert.deepEqual(found('package-lock.json', body), ['string-width@4.2.3']);
+    });
+
+    it('lockfiles in subdirectories', () => {
+      const body = '     "node_modules/lodash": {\n+      "version": "4.17.15",';
+      assert.deepEqual(found('apps/web/package-lock.json', body), ['lodash@4.17.15']);
+    });
+
+    it('yarn classic scoped and multi-range entries', () => {
+      const body = [
+        ' "@babel/traverse@^7.0.0", "@babel/traverse@^7.1.0":',
+        '-  version "7.23.0"',
+        '+  version "7.20.0"',
+        ' lodash@^4.17.0:',
+        '+  version "4.17.15"',
+      ].join('\n');
+      assert.deepEqual(found('yarn.lock', body), ['@babel/traverse@7.20.0', 'lodash@4.17.15']);
+    });
+
+    it('yarn berry entries, skipping workspaces', () => {
+      const body = [
+        '+"lodash@npm:^4.17.0":',
+        '+  version: 4.17.15',
+        '+"my-app@workspace:.":',
+        '+  version: 0.0.0-use.local',
+      ].join('\n');
+      assert.deepEqual(found('yarn.lock', body), ['lodash@4.17.15']);
+    });
+
+    it('pnpm v5, v6 and v9 package keys', () => {
+      const body = [
+        '+  /minimist/1.2.5:',
+        "+  /react-dom@18.2.0(react@18.2.0):",
+        "+  '@babel/core@7.20.0':",
+        '+  lodash@4.17.15: {}',
+        '+      version: 4.17.15',
+        '+    resolution: {integrity: sha512-abc}',
+      ].join('\n');
+      assert.deepEqual(found('pnpm-lock.yaml', body), [
+        'minimist@1.2.5', 'react-dom@18.2.0', '@babel/core@7.20.0', 'lodash@4.17.15',
+      ]);
     });
   });
 

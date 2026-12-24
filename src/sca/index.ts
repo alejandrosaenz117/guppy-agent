@@ -1,5 +1,6 @@
 import * as core from '@actions/core';
-import { extractPackagesFromDiff } from './lockfile.js';
+import { extractPackagesFromDiff, detectEcosystem } from './lockfile.js';
+import { locatePackage } from './locate.js';
 import type { DetectedPackage, OsvVulnerability, ScannerAdapter, ScaFinding } from '../types.js';
 import type { ScaHunter } from './hunter.js';
 
@@ -13,11 +14,13 @@ import type { ScaHunter } from './hunter.js';
  */
 export class ScaAuditor {
   private preExtractedPackages?: DetectedPackage[];
+  private diff = '';
 
   constructor(
     private adapter: ScannerAdapter,
     private hunter: ScaHunter | null, // null when reachability disabled
     preExtractedPackages?: DetectedPackage[],
+    private rawDiff?: string, // unredacted diff, for accurate comment locations
   ) {
     this.preExtractedPackages = preExtractedPackages;
   }
@@ -27,36 +30,21 @@ export class ScaAuditor {
    * Returns ScaFinding[] with vulnerability and reachability information
    */
   async audit(diff: string): Promise<ScaFinding[]> {
+    this.diff = diff;
     // Stage 1: Extract packages from lockfile changes
     // Use pre-extracted packages if available (from raw diff before scrubbing)
     // Otherwise extract from the provided diff
-    let packages = this.preExtractedPackages || extractPackagesFromDiff(diff);
+    const packages = this.preExtractedPackages || extractPackagesFromDiff(diff);
 
     if (packages.length === 0) {
       return [];
     }
 
-    // Cap packages at 500 to prevent DoS via unbounded package lists
-    if (packages.length > 500) {
-      core.warning('[Guppy SCA] Package list truncated at 500 to prevent DoS attacks');
-      packages = packages.slice(0, 500);
-    }
-
     core.info(`Detected ${packages.length} changed package(s)`);
 
-    // Build a map of package names to lockfile paths for later enrichment
-    const lockfileMap = this.buildLockfileMap(diff);
-
-    // Stage 2: Scan packages for vulnerabilities
-    let vulns: OsvVulnerability[];
-    try {
-      vulns = await this.adapter.scan(packages);
-    } catch (error) {
-      core.warning(
-        `Vulnerability scanning failed: ${error instanceof Error ? error.message : String(error)}`
-      );
-      return [];
-    }
+    // Stage 2: Scan packages for vulnerabilities.
+    // Scanner errors propagate so that an unscanned PR fails instead of passing.
+    const vulns: OsvVulnerability[] = await this.adapter.scan(packages);
 
     if (vulns.length === 0) {
       return [];
@@ -69,7 +57,7 @@ export class ScaAuditor {
       core.info('Running reachability analysis...');
       try {
         const findings = await this.hunter.analyze(vulns, diff);
-        return this.enrichFindingsWithLockfilePath(findings, lockfileMap);
+        return this.addLocations(findings);
       } catch (error) {
         // Hunter errors are already handled internally with UNKNOWN verdicts
         core.warning(
@@ -91,92 +79,36 @@ export class ScaAuditor {
       confidence: undefined,
     }));
 
-    return this.enrichFindingsWithLockfilePath(findings, lockfileMap);
+    return this.addLocations(findings);
   }
 
   /**
-   * Sanitizes file paths to prevent log injection attacks.
-   * Strips :: metacharacters and other dangerous characters.
+   * Attach the lockfile path and added line for each finding's package.
+   * Only packages with findings are located, so large lockfiles stay cheap.
    */
-  private sanitisePath(path: string): string {
-    return path.replace(/::/g, '_').replace(/[^a-zA-Z0-9._\/-]/g, '_');
-  }
-
-  /**
-   * Build a map of package names to their lockfile paths
-   */
-  private buildLockfileMap(diff: string): Map<string, string> {
-    const lockfileMap = new Map<string, string>();
+  private addLocations(findings: ScaFinding[]): ScaFinding[] {
+    const wanted = new Set(findings.map(f => f.package.name));
+    const locations = new Map<string, { file: string; line?: number }>();
 
     // Split by "diff --git" to get individual file diffs
-    const fileDiffs = diff.split(/^diff --git /m).slice(1);
-
-    for (const fileDiff of fileDiffs) {
+    for (const fileDiff of (this.rawDiff ?? this.diff).split(/^diff --git /m).slice(1)) {
       const lines = fileDiff.split('\n');
-      if (lines.length === 0) continue;
-
       // First line contains the file paths: a/path b/path
-      const firstLine = lines[0];
-      const filename = this.extractFilename(firstLine);
+      const file = lines[0].split(' b/')[1];
+      if (!file || !detectEcosystem(file)) continue;
 
-      // Detect ecosystem from filename to validate it's a lockfile
-      if (!this.isLockfile(filename)) {
-        continue;
-      }
-
-      // Extract packages from this lockfile to map them
-      const packages = extractPackagesFromDiff(`diff --git ${firstLine}\n${lines.slice(1).join('\n')}`);
-      for (const pkg of packages) {
-        // Sanitise path before storing to prevent log injection
-        lockfileMap.set(pkg.name, this.sanitisePath(filename));
+      for (const pkg of extractPackagesFromDiff(`diff --git ${fileDiff}`)) {
+        if (!wanted.has(pkg.name)) continue;
+        const location = { file, line: locatePackage(lines, pkg.name, pkg.version) };
+        locations.set(`${pkg.name}@${pkg.version}`, location);
+        locations.set(pkg.name, location); // fallback if the versions are written differently
       }
     }
 
-    return lockfileMap;
-  }
-
-  /**
-   * Extract filename from the first line of a file diff.
-   * Format: "a/path/to/file b/path/to/file"
-   */
-  private extractFilename(line: string): string {
-    const parts = line.split(' b/');
-    if (parts.length < 2) {
-      return '';
-    }
-    const aPath = parts[0].replace(/^a\//, '');
-    return aPath;
-  }
-
-  /**
-   * Check if filename is a lockfile we care about
-   */
-  private isLockfile(filename: string): boolean {
-    if (!filename) return false;
-
-    const lowerFilename = filename.toLowerCase();
-    return (
-      lowerFilename === 'package-lock.json' ||
-      lowerFilename === 'yarn.lock' ||
-      lowerFilename === 'pnpm-lock.yaml' ||
-      lowerFilename === 'pipfile.lock' ||
-      lowerFilename === 'poetry.lock' ||
-      lowerFilename === 'go.sum' ||
-      lowerFilename === 'cargo.lock' ||
-      lowerFilename === 'gemfile.lock'
-    );
-  }
-
-  /**
-   * Enrich findings with lockfile path information
-   */
-  private enrichFindingsWithLockfilePath(
-    findings: ScaFinding[],
-    lockfileMap: Map<string, string>
-  ): ScaFinding[] {
     return findings.map(finding => ({
       ...finding,
-      file: lockfileMap.get(finding.package.name),
+      ...(locations.get(`${finding.package.name}@${finding.package.version}`)
+        ?? locations.get(finding.package.name)),
     }));
   }
 }

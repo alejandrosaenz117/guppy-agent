@@ -31,6 +31,7 @@ export interface OsvVulnerability extends Enrichable {
   fixed_version?: string;
   vulnerable_function?: string;
   cwe_ids?: string[];
+  malicious?: boolean; // malware: it runs on install, whether or not code imports it
 }
 
 export interface ScannerAdapter {
@@ -44,6 +45,7 @@ export interface ScaFinding {
   reachability?: ReachabilityVerdict;
   confidence?: 1 | 2 | 3;
   file?: string; // Path to lockfile where this vulnerability was detected
+  line?: number; // Added line in that lockfile's diff, used to anchor PR comments
 }
 
 // Security finding from Guppy's analysis
@@ -80,7 +82,7 @@ export const ActionInputsSchema = z.object({
   sca_scanner: z.enum(['osv']).default('osv').describe('SCA scanner to use'),
   sca_reachability: z.boolean().default(true).describe('Enable reachability analysis for vulnerabilities'),
   sca_reachability_threshold: z.enum(['critical', 'high', 'medium', 'low', 'none']).default('high').describe('Severity threshold for reachability analysis'),
-  sca_reachability_confidence_threshold: z.union([z.literal(1), z.literal(2), z.literal(3)]).default(2).describe('Confidence threshold for reachability verdicts'),
+  sca_reachability_confidence_threshold: z.union([z.literal(1), z.literal(2), z.literal(3)]).default(3).describe('Confidence threshold for reachability verdicts'),
 });
 
 export type ActionInputs = z.infer<typeof ActionInputsSchema>;

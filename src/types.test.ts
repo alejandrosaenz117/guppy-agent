@@ -327,10 +327,10 @@ describe('ActionInputsSchema SCA fields', () => {
     assert.equal(result.data?.sca_reachability_threshold, 'high');
   });
 
-  it('defaults sca_reachability_confidence_threshold to 2 when omitted', () => {
+  it('defaults sca_reachability_confidence_threshold to 3 when omitted', () => {
     const result = ActionInputsSchema.safeParse(validInputs);
     assert.ok(result.success);
-    assert.equal(result.data?.sca_reachability_confidence_threshold, 2);
+    assert.equal(result.data?.sca_reachability_confidence_threshold, 3);
   });
 
   it('accepts valid sca_reachability_confidence_threshold values 1, 2, 3', () => {
